@@ -96,9 +96,9 @@ function panel(t: TestContext, lang = "en") {
   const defaults: RawArmPreferences = api.defaultRawArmPreferences();
   const pose = { xyz: [0, 0, 0.2], rpy: [0, 0, 0] };
   const q = Array(6).fill(0);
-  const model = { joints: q.map((_, i) => ({ name: `joint_${i + 1}`, lower: -3, upper: 3 })), home: q, folded: [0, -1.57, 1.57, 0, 0, 0], tcp: pose,
-    tool: { kind: "gp80", joint: { name: "finger_joint1", lower: 0, upper: 0.04 }, closed: 0, open: 0.04 } };
-  const gr80 = { kind: "gr80", joint: { name: "jaw_joint1", lower: -0.266, upper: 0 }, closed: 0, open: -0.266 };
+  const model = { joints: q.map((_, i) => ({ name: `joint_${i + 1}`, lower: -3, upper: 3 })), home: q, park: [0, -1.57, 1.57, 0, 0, 0], folded: [0, -1.57, 1.57, 0, 0, 0], tcp: pose,
+    tool: { kind: "gp80", joint: { name: "finger_joint1", lower: 0, upper: 0.04 }, closed: 0, open: 0.04, opening_per_joint_unit: 2 } };
+  const gr80 = { kind: "gr80", joint: { name: "jaw_joint1", lower: -0.266, upper: 0 }, closed: 0, open: -0.266, opening_per_joint_unit: 1 };
   const factory: FactoryReading[] = q.map(() => ({ state: "valid", factor: 1 }));
   const session = { iface: "can0", data_bitrate: 5000000, arm_xml: "<robot />", tool_xml: "<tool />", model, factory, gravity_scale: q.map(() => 1),
     installation: defaults.installation, gains: defaults.gains, limits: defaults.limits, goal_tolerance: defaults.goalTolerance };
@@ -162,6 +162,7 @@ for (const { tool, entry, mode } of [
     const p = panel(t, tool === "bare" ? "zh" : "en");
     const mounted = tool === "bare" ? null : tool === "gr80" ? p.gr80 : p.session.model.tool;
     p.session.model.folded[2] = 3.14;
+    p.session.model.park[2] = 1.2;
     p.session.gains.damping = 0.05;
     p.session.limits.jerk = 3;
     p.ipc.raw_arm_session = () => ({ ...p.session, model: { ...p.session.model, tool: mounted } });
@@ -190,7 +191,7 @@ for (const { tool, entry, mode } of [
     assert.equal(p.button(label).props.disabled, true);
     await act(async () => { pending.resolve(); });
     assert.equal(p.entry.value, "joints");
-    assert.deepEqual(p.jointTargets, [0, -1.57, 1.57, 0, 0, 0]);
+    assert.deepEqual(p.jointTargets, p.session.model.park);
     if (mounted) assert.equal(p.gripperTargetInput.value, 0);
     const expectedGripper = mounted && {
       kind: tool, speed: tool === "gp80" ? 0.002 : 2, acceleration: tool === "gp80" ? 0.003 : 3, max_torque_permille: 140,
@@ -243,7 +244,7 @@ for (const { name, kind, open, displayPerJoint, commandPerJoint } of [
 ]) {
   test(`${name} previews and commands its model's gripper endpoints and midpoint`, async t => {
     const p = panel(t);
-    p.session.model.tool = { kind, closed: 0, open, joint: {
+    p.session.model.tool = { kind, closed: 0, open, opening_per_joint_unit: commandPerJoint, joint: {
       name: kind === "gr80" ? "jaw_joint1" : "finger_joint1", lower: Math.min(0, open), upper: Math.max(0, open),
     } };
     p.ipc.raw_arm_session = () => p.session;

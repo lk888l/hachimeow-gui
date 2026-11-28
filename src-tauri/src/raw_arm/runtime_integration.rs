@@ -6,6 +6,7 @@ use can_transport::{CanBus, CanCapabilities, CanFilter, CanFrame, CanIoError, Ca
 use hex_motor::meow_motor::{SignedQ8_24, PRODUCT_CODE_4310, VENDOR_ID};
 use std::{
     collections::HashMap,
+    f64::consts::TAU,
     sync::{Arc, Mutex},
 };
 use tokio::sync::{mpsc, oneshot};
@@ -319,7 +320,10 @@ async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
     arm.initialize().await.unwrap();
     let (axes, _) = installation.axes(&arm, &model);
     let mut servo = arm.enable_hold(model, axes).await.unwrap();
-    let measured = ToolFeedback::read(&servo, ToolKind::Gr80).unwrap().position;
+    let measured = servo
+        .mounted_gripper_state(ToolKind::Gr80)
+        .unwrap()
+        .position;
     let encoder_count = rad_per_rev / f64::from(1 << SignedQ8_24::FRACTIONAL_BITS);
     assert!(
         (measured - open).abs() <= encoder_count,
@@ -335,10 +339,7 @@ async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
         (serde_json::json!({"position": -0.133}), -0.133),
         (serde_json::json!("open"), open),
     ] {
-        motion(target)
-            .execute(&mut servo, info.tool.as_ref(), PERIOD)
-            .await
-            .unwrap();
+        motion(target).execute(&mut servo, PERIOD).await.unwrap();
         let expected = SignedQ8_24::from_revolutions(angle / rad_per_rev)
             .unwrap()
             .raw()
@@ -349,7 +350,7 @@ async fn gr80_feedback_and_commands_follow_negative_motor_turns_when_opening() {
         );
     }
     let err = motion(serde_json::json!({"position": -0.270}))
-        .execute(&mut servo, info.tool.as_ref(), PERIOD)
+        .execute(&mut servo, PERIOD)
         .await
         .unwrap_err();
     assert!(
@@ -385,24 +386,18 @@ async fn gr80_float_accepts_feedback_at_both_tolerance_limits() {
             jaw_offset_rad: boundary,
         };
         let config = installation.bus_config(Some(ToolKind::Gr80)).unwrap();
-        let encoder = config.tool.unwrap().encoder;
         let mut bus = ArmBus::new(can.clone(), config).unwrap();
         bus.initialize().await.unwrap();
         let (axes, _) = installation.axes(&bus, &model);
-        let feedback = monitor(&bus, &mut model, &axes, encoder)
-            .unwrap()
-            .tool
-            .unwrap();
+        let feedback = monitor(&bus, &mut model, &axes).unwrap().tool.unwrap();
         assert_eq!(
             (feedback.position, feedback.model_position),
             (boundary, endpoint)
         );
         for offset in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
-            let invalid = ToolEncoder {
-                offset,
-                ..encoder.unwrap()
-            };
-            assert!(monitor(&bus, &mut model, &axes, Some(invalid)).is_err());
+            let mut invalid = installation.clone();
+            invalid.jaw_offset_rad = offset;
+            assert!(invalid.bus_config(Some(ToolKind::Gr80)).is_err());
         }
         let gains = Gains {
             kp: [0.; AXES],
@@ -679,7 +674,7 @@ async fn start_gp80_session(
         jaw_offset_rad: 0.,
     };
     let config = installation.bus_config(Some(ToolKind::Gp80)).unwrap();
-    let tool = (info.tool.unwrap(), config.tool.unwrap().encoder.unwrap());
+    let kind = info.tool.unwrap().kind;
     let arm = initialize_arm(can.clone(), config, &[]).await.unwrap();
     {
         let drives = can.drives.lock().unwrap();
@@ -703,7 +698,7 @@ async fn start_gp80_session(
         model,
         axes,
         installation.factor,
-        Some(tool),
+        Some(kind),
         rx,
         publisher,
     ));
@@ -944,7 +939,10 @@ async fn initial_factory_read_error_reports_the_axis_and_connect_can_be_retried(
         .await
         .err()
         .unwrap();
-    assert!(error.contains("(3,") && error.contains("0x08000020"), "{error}");
+    assert!(
+        error.contains("(3,") && error.contains("0x08000020"),
+        "{error}"
+    );
     let arm = initialize_arm(can.clone(), config, &[]).await.unwrap();
     assert_eq!(
         arm.cached_factory_calibration(CAL_AXIS)

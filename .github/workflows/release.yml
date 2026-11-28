@@ -31,6 +31,9 @@ on:
 permissions:
   contents: write
 
+env:
+  HEX_ARM_REV: 9a9fac18dcc18284453fefee187c2d96d8bb7b69
+
 jobs:
   version:
     runs-on: ubuntu-22.04
@@ -42,7 +45,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: hachimeow/hex-arm
-          ref: 54f2ca4b26bf91701a2a678cba7e6178a979712b
+          ref: ${{ env.HEX_ARM_REV }}
           path: _arm
       - name: Place arm driver in the sibling layout
         shell: bash
@@ -90,7 +93,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: hachimeow/hex-arm
-          ref: 54f2ca4b26bf91701a2a678cba7e6178a979712b
+          ref: ${{ env.HEX_ARM_REV }}
           path: _arm
       - name: Place arm driver in the sibling layout
         shell: bash
@@ -149,7 +152,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           repository: hachimeow/hex-arm
-          ref: 54f2ca4b26bf91701a2a678cba7e6178a979712b
+          ref: ${{ env.HEX_ARM_REV }}
           path: _arm
       - name: Place arm driver in the sibling layout
         shell: bash

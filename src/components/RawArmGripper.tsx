@@ -20,10 +20,11 @@ export function RawArmGripper({ tool, feedback, target, setTarget, settings, set
   const { lang } = useI18n();
   const zh = lang === "zh";
   const rotary = tool.kind === "gr80";
-  const { displayPerJoint, siPerDisplay, unit, step } = gripperUnits[tool.kind];
+  const { siPerDisplay, unit, step } = gripperUnits[tool.kind];
+  const displayPerJoint = tool.opening_per_joint_unit / siPerDisplay;
   const { lower, upper } = tool.joint;
   const { speed, acceleration, torque } = settings;
-  const label = rotary ? (zh ? "单爪角" : "jaw angle") : (zh ? "开口全宽" : "full opening");
+  const label = rotary ? (zh ? "输入关节角" : "input joint angle") : (zh ? "开口全宽" : "full opening");
   const profile = gripperProfile(tool.kind, settings);
   const valid = target !== null && target >= lower && target <= upper && profile !== null;
 
@@ -31,7 +32,7 @@ export function RawArmGripper({ tool, feedback, target, setTarget, settings, set
     if (!canMove || !valid) return;
     move({
       ...profile,
-      target: target === tool.closed ? "closed" : target === tool.open ? "open" : { position: target * displayPerJoint * siPerDisplay },
+      target: target === tool.closed ? "closed" : target === tool.open ? "open" : { position: target * tool.opening_per_joint_unit },
     });
   }
 

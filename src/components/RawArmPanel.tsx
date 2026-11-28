@@ -277,7 +277,7 @@ export function RawArmPanel() {
   async function park() {
     if (!canPark) return;
     setEntry("joints");
-    setQ([0, -1.57, 1.57, 0, 0, 0]);
+    setQ(model.info.park);
     if (tool) setToolTarget(0);
     try { await rawArm.park(prefs.gains, prefs.limits, parkGripper); }
     finally { setRevision(n => n + 1); }
@@ -363,8 +363,8 @@ export function RawArmPanel() {
           <Button type="primary" disabled={!canStartMotion || !executablePreview}
             onClick={() => { if (executablePreview) void action(() => rawArm.execute(executablePreview.id, prefs.gains), "enable"); }}>{zh ? "从当前位置移至目标" : "Move to target from current pose"}</Button>
           <Button disabled={!canPark} onClick={() => void action(park, "enable")}
-            title={zh ? "立即移至 J2 = -1.57 rad、J3 = 1.57 rad，其余轴和夹爪回到 0，到位后保持。" :
-              "Move immediately to J2 = -1.57 rad and J3 = 1.57 rad, with all other joints and the gripper at zero. Hold at the target."}>
+            title={zh ? "移至收纳姿态，夹爪归零，到位后保持。" :
+              "Move to the storage pose, return the gripper to zero, and hold."}>
             {zh ? "回到默认摆放" : "Return to storage pose"}
           </Button>
           <Button disabled={!connected || priority !== null || mode !== "hold"} onClick={() => void priorityAction("brake")}>

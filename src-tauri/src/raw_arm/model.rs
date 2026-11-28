@@ -5,18 +5,12 @@ use hex_arm::{
     JointState, Point3, ToolModel,
 };
 use serde::{Deserialize, Serialize};
-use std::f64::consts::TAU;
 
 pub(super) const AXES: usize = 6;
 pub(super) type Q = [f64; AXES];
-pub(super) const PARK_POSITION: Q = [0., -1.57, 1.57, 0., 0., 0.];
+pub(super) use hex_arm::firefly_y6::PARK_POSITION;
 
-#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub(crate) enum ToolKind {
-    Gp80,
-    Gr80,
-}
+pub(crate) use hex_arm::GripperKind as ToolKind;
 
 #[derive(Clone, Serialize)]
 pub(crate) struct ToolInfo {
@@ -24,69 +18,35 @@ pub(crate) struct ToolInfo {
     joint: JointInfo,
     pub(super) closed: f64,
     pub(super) open: f64,
+    opening_per_joint_unit: f64,
 }
 
 pub(super) fn load(arm_xml: &str, tool_xml: Option<&str>) -> anyhow::Result<(ArmModel, ModelInfo)> {
-    let mut model = ArmModel::new(Description::from_urdf(arm_xml, "base_link", "link_6")?)?;
-    let expected = [
-        "joint_1", "joint_2", "joint_3", "joint_4", "joint_5", "joint_6",
-    ];
-    anyhow::ensure!(
-        model.joints().iter().map(|j| j.name.as_str()).eq(expected),
-        "Expected Firefly Y6 joints joint_1 through joint_6"
-    );
+    let (mut model, presets) = hex_arm::firefly_y6::from_urdf(arm_xml)?;
     let tool = if let Some(xml) = tool_xml {
-        let tool = ToolModel::new(
+        let tool = ToolModel::closed_gripper_from_description(
             Description::from_urdf(xml, "base_link", "tcp")?,
             Isometry3::identity(),
-            &[0.0],
         )?;
-        let [joint] = tool.joints() else {
-            anyhow::bail!("Expected one independent GP80 or GR80 joint");
-        };
-        anyhow::ensure!(
-            joint.lower.is_finite() && joint.upper.is_finite(),
-            "Expected finite gripper joint limits"
-        );
-        // The driver's gripper commands identify the product by robot name,
-        // independent joint name and joint type, including for imported URDFs.
-        let robot = urdf_rs::read_from_string(xml)?;
-        let joint_type = robot
-            .joints
-            .iter()
-            .find(|j| j.name == joint.name)
-            .map(|j| &j.joint_type);
-        let kind = match (robot.name.as_str(), joint.name.as_str(), joint_type) {
-            ("gp80", "finger_joint1", Some(urdf_rs::JointType::Prismatic)) => ToolKind::Gp80,
-            ("gr80", "jaw_joint1", Some(urdf_rs::JointType::Revolute)) => ToolKind::Gr80,
-            _ => anyhow::bail!(
-                "Expected a GP80 with prismatic finger_joint1 or a GR80 with revolute jaw_joint1"
-            ),
-        };
-        // GR80 closes at zero. Older imported models open towards positive angles.
-        let (closed, open) = if kind == ToolKind::Gr80 && joint.upper <= 0. {
-            (joint.upper, joint.lower)
-        } else {
-            (joint.lower, joint.upper)
-        };
+        let spec = tool.gripper()?;
         let info = ToolInfo {
-            kind,
-            joint: joint.into(),
-            closed,
-            open,
+            kind: spec.kind,
+            joint: spec.joint.into(),
+            closed: spec.closed,
+            open: spec.open,
+            opening_per_joint_unit: spec.kind.opening_per_joint_unit(),
         };
         model.set_tool(Some(tool));
         Some(info)
     } else {
         None
     };
-    let arm = urdf_rs::read_from_string(arm_xml)?;
-    let (home, folded) = preset_poses(&model, &arm);
     let info = ModelInfo {
         joints: model.joints().iter().map(JointInfo::from).collect(),
-        home,
-        folded,
-        tcp: pose(&model, &home)?,
+        home: presets.home,
+        folded: presets.folded,
+        park: PARK_POSITION,
+        tcp: pose(&model, &presets.home)?,
         tool,
     };
     Ok((model, info))
@@ -114,35 +74,9 @@ pub(crate) struct ModelInfo {
     joints: Vec<JointInfo>,
     pub(super) home: Q,
     folded: Q,
+    park: Q,
     tcp: Pose,
     pub(super) tool: Option<ToolInfo>,
-}
-
-fn preset_poses(model: &ArmModel, arm: &urdf_rs::Robot) -> (Q, Q) {
-    let home = std::array::from_fn(|i| {
-        PARK_POSITION[i].clamp(model.joints()[i].lower, model.joints()[i].upper)
-    });
-
-    // Firefly's physical elbow angle is the J3 origin pitch plus the joint reading.
-    // Account for that pitch when computing the folded calibration pose.
-    let pitch = arm
-        .joints
-        .iter()
-        .find(|j| j.name == "joint_3")
-        .and_then(|j| {
-            let [roll, pitch, yaw] = j.origin.rpy.0;
-            let [x, y, z] = j.axis.xyz.0;
-            (j.joint_type == urdf_rs::JointType::Revolute
-                && x == 0.
-                && y > 0.
-                && z == 0.
-                && roll == 0.
-                && yaw == 0.)
-                .then_some(pitch)
-        })
-        .unwrap_or(0.);
-    let folded = [0., -1.57, 3.14 - pitch, 0., 0., 0.];
-    (home, folded)
 }
 
 #[derive(Clone, Serialize)]
@@ -215,19 +149,12 @@ pub(crate) struct Limits {
 
 impl Limits {
     pub(super) fn axes(self) -> anyhow::Result<[AxisLimits; AXES]> {
-        anyhow::ensure!(
-            [self.velocity, self.acceleration, self.jerk]
-                .iter()
-                .all(|v| v.is_finite() && *v > 0.),
-            "Velocity, acceleration and jerk must be positive"
-        );
-        let map = BusConfig::firefly_y6(None).mapping;
-        let wire_speed = TAU * f64::from(map.velocity_max.min(-map.velocity_min));
-        Ok([AxisLimits {
-            velocity: self.velocity.min(wire_speed),
+        let limits = BusConfig::firefly_y6(None).axis_limits(AxisLimits {
+            velocity: self.velocity,
             acceleration: self.acceleration,
             jerk: self.jerk,
-        }; AXES])
+        })?;
+        Ok([limits; AXES])
     }
 }
 

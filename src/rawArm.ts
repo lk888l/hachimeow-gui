@@ -4,8 +4,8 @@ export interface Pose { xyz: number[]; rpy: number[] }
 export type ToolKind = "gp80" | "gr80";
 export type Product = "firefly_y6" | ToolKind;
 interface ModelJoint { name: string; lower: number; upper: number }
-export interface MountedTool { kind: ToolKind; joint: ModelJoint; closed: number; open: number }
-export interface RawModel { joints: ModelJoint[]; home: number[]; folded: number[]; tcp: Pose; tool: MountedTool | null }
+export interface MountedTool { kind: ToolKind; joint: ModelJoint; closed: number; open: number; opening_per_joint_unit: number }
+export interface RawModel { joints: ModelJoint[]; home: number[]; folded: number[]; park: number[]; tcp: Pose; tool: MountedTool | null }
 export interface MotionLimits { velocity: number; acceleration: number; jerk: number }
 export interface GoalTolerance { position_rad: number; velocity_rad_s: number }
 export interface ArmGains { kp: number[]; kd: number[]; damping: number }
@@ -115,8 +115,8 @@ export function defaultRawArmPreferences(): RawArmPreferences {
 
 // The GP80 URDF joint is one finger in metres. Its command and readout use full width.
 export const gripperUnits = {
-  gp80: { displayPerJoint: 2000, siPerDisplay: 0.001, unit: "mm", step: 0.1 },
-  gr80: { displayPerJoint: 1, siPerDisplay: 1, unit: "rad", step: 0.01 },
+  gp80: { siPerDisplay: 0.001, unit: "mm", step: 0.1 },
+  gr80: { siPerDisplay: 1, unit: "rad", step: 0.01 },
 } as const;
 
 export function gripperProfile(kind: ToolKind, { speed, acceleration, torque }: GripperSettings): GripperProfile | null {

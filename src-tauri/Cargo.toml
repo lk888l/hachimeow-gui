@@ -52,7 +52,6 @@ chrono = "0.4"
 hex-motor = "0.3.3"
 # The Raw CAN arm shares the published motor driver. CI pins the sibling source.
 hex-arm = { path = "../../hex-arm" }
-urdf-rs = "0.10"
 
 # Public, secret-free runtime for the current HPM USB Bootloader. It owns the
 # strict legacy profile/package parser and flash state machine; the Tauri
@@ -78,6 +77,9 @@ prost = "0.13"
 hex-arm-dynamics = "0.1.1"
 if-addrs = "0.15"
 mdns-sd = "0.21.0"
+
+[dev-dependencies]
+urdf-rs = "0.10"
 
 # The `gs_usb` backend (candleLight over USB, CAN-FD) is cross-platform, so
 # it's enabled on every target. On Linux we additionally build `socketcan`.

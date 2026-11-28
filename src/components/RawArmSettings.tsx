@@ -150,10 +150,10 @@ export function RawArmSettings({ prefs, change, connected, toolKind, factory, ca
               onChange={v => { if (v !== null) setInstall({ finger_offset_m: v / 1000 }); }} /></label>
         </div>}
         {toolKind === "gr80" && <div className="raw-arm__fields">
-          <label>{zh ? "GR80 单爪转角" : "GR80 single-jaw travel"} · rad/rev
+          <label>{zh ? "GR80 输入关节转角" : "GR80 input joint travel"} · rad/rev
             <InputNumber disabled={connected} value={installation.jaw_rad_per_rev} step={0.01}
               onChange={v => { if (v !== null) setInstall({ jaw_rad_per_rev: v }); }} /></label>
-          <label>{zh ? "单爪零偏" : "Jaw offset"} · rad
+          <label>{zh ? "输入关节零偏" : "Input joint offset"} · rad
             <InputNumber disabled={connected} value={installation.jaw_offset_rad} step={0.001}
               onChange={v => { if (v !== null) setInstall({ jaw_offset_rad: v }); }} /></label>
         </div>}

@@ -1,15 +1,12 @@
 use super::commands::{Command, Inbox};
 use super::gripper::ToolFeedback;
-use super::model::{feedback_poses, Limits, Pose, PreviewSeed, ToolInfo, ToolKind, AXES, Q};
-use anyhow::{anyhow, ensure, Context, Result};
+use super::model::{feedback_poses, Limits, Pose, PreviewSeed, ToolKind, AXES, Q};
+use anyhow::{anyhow, ensure, Result};
 use hex_arm::hardware::{
-    ArmBus, AxisControl, BusConfig, CycleReport, Direction, GoalTolerance, MeowMotorLogic, Servo,
-    ToolEncoder,
+    ArmBus, AxisControl, BusConfig, CycleReport, Direction, GoalTolerance, Servo, ToolEncoder,
 };
 use hex_arm::{ArmModel, JointState};
-use hex_motor::meow_motor::MeowFactoryCalibration;
 use serde::{Deserialize, Serialize};
-use std::f64::consts::TAU;
 use std::time::{Duration, Instant};
 use tokio::sync::watch;
 use tokio::time::{interval, MissedTickBehavior};
@@ -86,8 +83,7 @@ impl Installation {
         let mut factors = Vec::with_capacity(AXES);
         for (i, joint) in model.joints().iter().enumerate() {
             let node_id = (i + 1) as u8;
-            let factory =
-                FactoryReading::from_calibration(bus.cached_factory_calibration(node_id), None);
+            let factory = FactoryReading::from_factor(bus.cached_torque_factor(node_id), None);
             axes.push(AxisControl {
                 joint: joint.name.clone(),
                 node_id,
@@ -136,17 +132,10 @@ impl FactoryReading {
         })
     }
 
-    fn from_calibration(
-        result: hex_arm::Result<&MeowFactoryCalibration>,
-        last_valid: Option<f64>,
-    ) -> Self {
+    fn from_factor(result: hex_arm::Result<Option<f64>>, last_valid: Option<f64>) -> Self {
         match result {
-            Ok(calibration) => match calibration.valid() {
-                Some(v) => Self::Valid {
-                    factor: v.torque.factor,
-                },
-                None => Self::Missing,
-            },
+            Ok(Some(factor)) => Self::Valid { factor },
+            Ok(None) => Self::Missing,
             Err(error) => Self::Error {
                 error: error.to_string(),
                 last_valid,
@@ -181,7 +170,7 @@ pub(crate) struct Gains {
 
 impl Gains {
     pub(super) fn apply(&self, axes: &[AxisControl], mode: Control) -> Result<Vec<AxisControl>> {
-        let map = BusConfig::firefly_y6(None).mapping;
+        let config = BusConfig::firefly_y6(None);
         let mut tuned = axes.to_vec();
         for (i, a) in tuned.iter_mut().enumerate() {
             ensure!(
@@ -193,15 +182,9 @@ impl Gains {
                 Control::Hold => (self.kp[i], self.kd[i]),
                 Control::Float => (0., self.damping),
             };
-            let scale = TAU * a.raw_nm_per_nm;
-            ensure!(
-                (0.0..=f64::from(map.kp_max)).contains(&(kp * scale))
-                    && (0.0..=f64::from(map.kd_max)).contains(&(kd * scale)),
-                "{} gains exceed the MIT encoding range",
-                a.joint
-            );
             a.kp_nm_per_rad = kp;
             a.kd_nm_s_per_rad = kd;
+            a.validate_gains(&config)?;
         }
         Ok(tuned)
     }
@@ -273,7 +256,7 @@ impl Feedback {
             moving: !report.at_trajectory_end,
             at_goal,
             tool: tool
-                .map(|kind| ToolFeedback::read(servo, kind))
+                .map(|kind| servo.mounted_gripper_state(kind))
                 .transpose()?,
         })
     }
@@ -343,64 +326,24 @@ impl Status {
     }
 }
 
-fn monitor(
-    bus: &ArmBus,
-    model: &mut ArmModel,
-    axes: &[AxisControl],
-    encoder: Option<ToolEncoder>,
-) -> Result<Feedback> {
-    let read = |id| -> Result<_> {
-        let s = bus.node_status(id)?;
-        ensure!(
-            s.connection.online && s.lifecycle.is_ready(),
-            "Node 0x{id:02x} has no live PDO feedback"
-        );
-        let rev = s
-            .measurements
-            .position
-            .context("Missing output-shaft position")?;
-        Ok((rev, s.measurements))
-    };
-    let mut q = Vec::with_capacity(AXES);
-    let mut velocity = Vec::with_capacity(AXES);
-    for a in axes {
-        let (rev, measurements) = read(a.node_id)?;
-        q.push(a.joint_position(rev.to_revolutions()));
-        let sign = match a.direction {
-            Direction::Positive => 1.,
-            Direction::Negative => -1.,
-        };
-        velocity.push(measurements.velocity_rev_per_s.unwrap_or(0.) * TAU * sign);
-    }
-    let tool = if let (Some(encoder), Some(tool)) = (encoder, model.tool_mut()) {
-        let (rev, measurements) = read(TOOL)?;
-        let (position, model_position) = encoder.gripper_positions(rev, tool, TOOL)?;
-        if tool.positions()[0] != model_position {
-            tool.set_positions(&[model_position])?;
-        }
-        Some(ToolFeedback {
-            position,
-            model_position,
-            velocity: measurements
-                .velocity_rev_per_s
-                .map(|v| v * encoder.units_per_rev),
-            torque_permille: measurements.torque_permille,
-            mode_display: measurements.mode_display,
-        })
-    } else {
-        None
-    };
+fn monitor(bus: &ArmBus, model: &mut ArmModel, axes: &[AxisControl]) -> Result<Feedback> {
+    let report = bus.monitor(model, axes)?;
+    let q = report.measured_q;
     let (tcp, preview_seed) = feedback_poses(model, &q)?;
     Ok(Feedback {
         tcp,
         preview_seed,
         q,
-        velocity,
+        velocity: report
+            .measured_velocity_rad_s
+            .into_iter()
+            .map(|v| v.unwrap_or(0.))
+            .collect(),
         acceleration: vec![0.; AXES],
         gravity_nm: None,
         moving: false,
         at_goal: false,
-        tool,
+        tool: report.gripper,
     })
 }
 
@@ -436,11 +379,11 @@ fn set_goal_tolerance(tx: &watch::Sender<Status>, tolerance: ArrivalTolerance) {
 }
 
 /// The servo stays on this task through preview, UI polling and operator pauses.
-/// Only Release calls disable_arm. A failed tick never releases a loaded arm.
+/// Only Release calls disable_all. A failed tick never releases a loaded arm.
 async fn serve(
     servo: &mut Servo<'_>,
     axes: &[AxisControl],
-    tool: Option<&ToolInfo>,
+    tool: Option<ToolKind>,
     mode: Mode,
     rx: &mut Inbox,
     tx: &watch::Sender<Status>,
@@ -470,7 +413,7 @@ async fn serve(
                         Ok(report) if refresh_arrival || previous_ui.elapsed() >= DISPLAY_PERIOD => {
                             if report.at_trajectory_end { limits = None; }
                             let at_goal = tx.borrow().goal_tolerance.at_goal(mode, &report);
-                            publish(tx, mode, Feedback::from_cycle(servo, tool.map(|t| t.kind), &report, at_goal));
+                            publish(tx, mode, Feedback::from_cycle(servo, tool, &report, at_goal));
                             refresh_arrival = false;
                             previous_ui = Instant::now();
                         }
@@ -500,7 +443,7 @@ async fn serve(
                 let _ = reply.send(result.map_err(|e| e.to_string()));
             }
             Command::MoveGripper(motion, reply) => {
-                interrupted_by = rx.gripper(motion.execute(servo, tool, PERIOD), reply).await;
+                interrupted_by = rx.gripper(motion.execute(servo, PERIOD), reply).await;
             }
             Command::DisableGripper(reply) => {
                 interrupted_by = rx.gripper(servo.disable_gripper(PERIOD), reply).await;
@@ -575,7 +518,7 @@ pub(super) async fn run(
     mut model: ArmModel,
     mut axes: Vec<AxisControl>,
     overrides: [Option<f64>; AXES],
-    tool: Option<(ToolInfo, ToolEncoder)>,
+    tool: Option<ToolKind>,
     mut rx: Inbox,
     tx: watch::Sender<Status>,
 ) {
@@ -583,18 +526,15 @@ pub(super) async fn run(
     timer.set_missed_tick_behavior(MissedTickBehavior::Skip);
     let mut next = None;
     let mut mode = Mode::Monitor;
-    let encoder = tool.as_ref().map(|(_, e)| *e);
-    let tool = tool.as_ref().map(|(info, _)| info);
     loop {
         let cmd = match next.take() {
             Some(cmd) => cmd,
             None => tokio::select! {
                 _ = timer.tick() => {
-                    if mode == Mode::Recovery && axes.iter().map(|a| a.node_id).chain(tool.map(|_| TOOL)).all(|id| bus.node_status(id)
-                        .is_ok_and(|s| s.connection.online && s.lifecycle.is_ready() && s.logic == Some(MeowMotorLogic::Disabled))) {
+                    if mode == Mode::Recovery && bus.all_disabled().unwrap_or(false) {
                         mode = Mode::Monitor;
                     }
-                    publish(&tx, mode, monitor(&bus, &mut model, &axes, encoder));
+                    publish(&tx, mode, monitor(&bus, &mut model, &axes));
                     continue;
                 }
                 cmd = rx.recv() => match cmd { Some(cmd) => cmd, None => break }
@@ -655,19 +595,13 @@ pub(super) async fn run(
                 let _ = reply.send(Ok(()));
             }
             Command::Release(reply) => {
-                let arm_release = bus.disable_arm().await;
-                let tool_release = if tool.is_some() {
-                    bus.disable_tool().await
-                } else {
-                    Ok(())
-                };
-                let res = arm_release.and(tool_release).map_err(|e| e.to_string());
+                let res = bus.disable_all().await.map_err(|e| e.to_string());
                 if res.is_ok() {
                     mode = Mode::Monitor;
                 } else {
                     mode = Mode::Recovery;
                 }
-                publish(&tx, mode, monitor(&bus, &mut model, &axes, encoder));
+                publish(&tx, mode, monitor(&bus, &mut model, &axes));
                 rx.invalidate_motion();
                 let _ = reply.send(res);
             }
@@ -684,7 +618,7 @@ pub(super) async fn run(
                     a.zero_offset_rad = offset;
                 }
                 tx.send_modify(|s| s.offsets = offsets);
-                publish(&tx, mode, monitor(&bus, &mut model, &axes, encoder));
+                publish(&tx, mode, monitor(&bus, &mut model, &axes));
                 let _ = reply.send(Ok(()));
             }
             Command::Offsets(_, reply) => {
@@ -697,8 +631,8 @@ pub(super) async fn run(
                 }
                 let i = usize::from(node - 1);
                 let previous = tx.borrow().factory[i].last_valid();
-                let calibration = bus.refresh_factory_calibration(node).await;
-                let reading = FactoryReading::from_calibration(calibration, previous);
+                let factor = bus.refresh_torque_factor(node).await;
+                let reading = FactoryReading::from_factor(factor, previous);
                 axes[i].raw_nm_per_nm = reading.effective(overrides[i]).unwrap_or_default();
                 tx.send_modify(|s| s.factory[i] = reading.clone());
                 let _ = reply.send(Ok(reading));
